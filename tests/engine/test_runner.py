@@ -1061,6 +1061,22 @@ class EngineTests(unittest.TestCase):
         self.assertIn("Added the page and its index link.", message)
         self.assertNotIn("ommit", message.split("\n\n")[1])
 
+    def test_w947_worker_prompts_say_the_summary_is_the_commit_body_and_ask_for_no_commit_state(self):
+        guidance = (RUNNER_ROOT / "prompts" / "generic.md").read_text()
+        self.assertIn("uses your result summary as the commit body", guidance)
+        self.assertIn("say nothing about whether the worktree is committed", guidance)
+        prompts = []
+        original = self.runner.run_session
+        def spy(prompt, directory, **kwargs):
+            prompts.append(prompt)
+            return original(prompt, directory, **kwargs)
+        self.runner.run_session = spy
+        self.runner.execute(limit=1)
+        implement = prompts[0]
+        self.assertIn("Your result summary becomes the commit body", implement)
+        self.assertIn("do not state whether the worktree is committed", implement)
+        self.assertNotIn("uncommitted", implement)
+
     def test_nested_sub_items_are_joined_into_their_criterion(self):
         # W-233's shape: a criterion ending in ':' whose content is a nested list.
         description = ("## Acceptance criteria\n\n"
@@ -2285,6 +2301,72 @@ class PureFunctionTests(unittest.TestCase):
                 message = runner_module.commit_message({"issue_id": "W-817", "last_result": {"summary": state}})
                 self.assertEqual(message.split("\n\n"), ["feat(w-817): implement validated issue deliverables",
                                                         "Linear-Issue: W-817"])
+
+    def test_w947_commit_body_drops_a_trailing_commit_state_phrase_and_keeps_the_sentence(self):
+        # The openings of starfinder commits 7fa5278, b871074 and 68e4761 (batch s214-fix4..6).
+        cases = [
+            ("I've made the A1 and A2 changes, uncommitted on runner/s214-fix4-20261123 (base 770be92). "
+             "The changed tests pass on the stand-in.",
+             "I've made the A1 and A2 changes. The changed tests pass on the stand-in."),
+            ("Implemented W-939 (option C), uncommitted in the worktree. `starfinder deconvolve wisdom` exits 2 "
+             "for `--border-quality` other than 2 or any `--tile-size`, before deconwolf, the store or the lock.",
+             "Implemented W-939 (option C). `starfinder deconvolve wisdom` exits 2 "
+             "for `--border-quality` other than 2 or any `--tile-size`, before deconwolf, the store or the lock."),
+            ("W-936 is implemented and left uncommitted. The `build-deconwolf` stage now sets "
+             "`SOURCE_DATE_EPOCH` 1741767906.",
+             "W-936 is implemented. The `build-deconwolf` stage now sets `SOURCE_DATE_EPOCH` 1741767906."),
+        ]
+        for summary, expected in cases:
+            for review_fix in (False, True):
+                with self.subTest(summary=summary[:30], review_fix=review_fix):
+                    message = runner_module.commit_message(
+                        {"issue_id": "W-947", "last_result": {"summary": summary}}, review_fix=review_fix)
+                    self.assertNotIn("uncommitted", message)
+                    self.assertEqual(" ".join(message.split("\n\n")[1].split()), expected)
+                    self.assertTrue(message.endswith("Linear-Issue: W-947"))
+        # Other senses of the words stay, in a sentence's middle or about something else.
+        kept = ("The test checks that the fixture file is uncommitted. The repair, left uncommitted on top of "
+                "456084d, adds the regression. A commit message is not committed text.")
+        message = runner_module.commit_message({"issue_id": "W-947", "last_result": {"summary": kept}})
+        self.assertEqual(" ".join(message.split("\n\n")[1].split()), kept)
+
+    def test_w947_commit_body_keeps_paragraphs_and_bullets_on_their_own_lines(self):
+        # 7fa5278's summary, shortened; its phase result keeps the line breaks.
+        summary = (
+            "The DW5 tests skip here because this host has no `dw`; the coordinating session runs them in the "
+            "image after the merge.\n\n"
+            "What changed:\n"
+            "- **The command (A1).** `starfinder deconvolve wisdom` now takes `--psf FILE` instead of "
+            "`--psf-shape` (no compatibility shim). It plans with that PSF file, and the key's `psf_shape_zyx` "
+            "is the file's shape.\n"
+            "- **The check in the command (A2).** A single parser, `reported_shapes`, reads the `image: [..], "
+            "psf: [..], job: [..]` line from deconwolf's stdout and turns X, Y, Z into Z, Y, X.\n"
+            "  A continuation line of the second bullet, left uncommitted on the branch.\n")
+        for review_fix in (False, True):
+            with self.subTest(review_fix=review_fix):
+                message = runner_module.commit_message(
+                    {"issue_id": "W-947", "last_result": {"summary": summary}}, review_fix=review_fix)
+                self.assertTrue(all(len(line) <= 72 for line in message.splitlines()))
+                title, body, trailer = message.split("\n\n", 2)[0], message.split("\n\n", 1)[1].rsplit("\n\n", 1)[0], \
+                    message.rsplit("\n\n", 1)[1]
+                self.assertEqual(trailer, "Linear-Issue: W-947")
+                paragraphs = body.split("\n\n")
+                self.assertEqual(len(paragraphs), 2)
+                self.assertTrue(paragraphs[0].startswith("The DW5 tests skip here"))
+                lines = paragraphs[1].splitlines()
+                self.assertEqual(lines[0], "What changed:")
+                self.assertEqual([line[:2] for line in lines if line.startswith("- ")], ["- ", "- "])
+                self.assertTrue(lines[1].startswith("- **The command (A1).** "))
+                second = next(i for i, line in enumerate(lines) if line.startswith("- **The check in"))
+                self.assertGreater(second, 1)
+                self.assertTrue(all(line.startswith("  ") for line in lines[2:second]))
+                self.assertNotIn("uncommitted", message)
+                self.assertEqual(" ".join(body.split()), " ".join(
+                    summary.replace(", left uncommitted on the branch", "").split()))
+        # An unbreakable token longer than 72 characters stays whole on its line.
+        token = "x" * 90
+        message = runner_module.commit_message({"issue_id": "W-947", "last_result": {"summary": f"- See {token} now"}})
+        self.assertIn(f"- See\n  {token}\n  now", message)
 
     def test_commit_body_has_no_600_character_cut_even_with_one_long_sentence(self):
         for summary in ("Verified the output. " * 60,

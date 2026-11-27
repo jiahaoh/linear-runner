@@ -688,6 +688,62 @@ def validate_review_result(result, issue, commit):
         raise RuntimeError("Independent acceptance is incomplete")
 
 
+_BULLET = re.compile(r"^(\s*(?:[-*+]|\d+[.)])\s+)(.*)$")
+# A commit-state statement: a sentence of its own or a final semicolon clause (W-817, W-823).
+_STALE_STATE = (r"(?:(?:the )?(?:changes|worktree) (?:are|is|remain|remains) (?:uncommitted|not committed)"
+                r"|nothing (?:is|was|has been) committed|no commit (?:is|was|has been) made)")
+# A commit-state phrase at the end of a sentence, after a comma or "and left" (W-947): ", uncommitted
+# on runner/x (base 770be92)", ", uncommitted in the worktree", " and left uncommitted". The sentence
+# keeps the rest. A phrase in the middle of a sentence ("The repair, left uncommitted on top of
+# 456084d, adds ...") and "the file is uncommitted" in another sense stay.
+_STALE_TAIL = (r"(?:,\s*(?:left\s+|kept\s+)?|\s+and\s+(?:is\s+|are\s+)?(?:left|kept|remains?)\s+)"
+               r"(?:uncommitted|not (?:yet )?committed)(?:\s+(?:on|in|at|from|against)\b[^.!?;,()]*?)?"
+               r"(?:\s*\([^()]*\))?")
+
+
+def _without_stale_state(text):
+    """``text`` (one paragraph or bullet) without its commit-state statements; empty if nothing is left."""
+    sentences = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        stale = (re.search(r"(?:^|;\s*)" + _STALE_STATE + r"[.!?]?$", sentence, re.I)
+                 or re.search(_STALE_TAIL + r"(?=[.!?]?$)", sentence, re.I))
+        if stale:
+            ending = sentence[-1] if sentence.endswith((".", "!", "?")) else ""
+            sentence = sentence[:stale.start()].rstrip()
+            if sentence:
+                sentence += ending
+        if sentence:
+            sentences.append(sentence)
+    return " ".join(sentences)
+
+
+def summary_body(summary):
+    """The commit body for a worker's ``summary``: paragraphs separated by a blank line, each Markdown
+    bullet on its own line, every paragraph or bullet wrapped at 72 characters (W-947), without the
+    worker's statements of the worktree's commit state."""
+    paragraphs = []
+    for block in re.split(r"\n\s*\n", summary.replace("\r\n", "\n")):
+        items = []  # [marker, text]: a bullet starts an item, any other line continues the item above
+        for line in block.splitlines():
+            bullet = _BULLET.match(line.expandtabs(4))
+            if bullet:
+                items.append([bullet.group(1), bullet.group(2)])
+            elif line.strip():
+                if items:
+                    items[-1][1] += " " + line
+                else:
+                    items.append(["", line])
+        lines = []
+        for marker, text in items:
+            text = _without_stale_state(" ".join(text.split()))
+            if text:
+                lines.append(textwrap.fill(text, 72, initial_indent=marker, subsequent_indent=" " * len(marker),
+                                           break_long_words=False, break_on_hyphens=False))
+        if lines:
+            paragraphs.append("\n".join(lines))
+    return "\n\n".join(paragraphs)
+
+
 COMMIT_TITLE_CHARS = 72
 
 
@@ -699,8 +755,10 @@ def commit_message(active, *, review_fix=False):
     ``feat(w-241): add a calibrated synthetic preset version with lognormal…`` replaces the
     uninformative ``feat(w-241): implement validated issue deliverables`` (W-251); a repair of
     review findings is ``fix(w-253): address review findings (document the codebook-aware…)``.
-    Explicit stale worktree commit-state statements are left out; the rest of the summary
-    is kept without a length cap. An issue snapshot without a title keeps the old wording.
+    Explicit stale worktree commit-state statements are left out, also a trailing phrase such as
+    ", uncommitted in the worktree" (the rest of its sentence stays); the rest of the summary is
+    kept without a length cap, with its paragraphs and bullet lines on their own lines (W-947).
+    An issue snapshot without a title keeps the old wording.
     """
     issue = active["issue_id"]
     title = " ".join(str((active.get("issue") or {}).get("title") or "").split()).rstrip(".")
@@ -718,25 +776,10 @@ def commit_message(active, *, review_fix=False):
     else:
         prefix = f"feat({issue.lower()}): "
         what = fit(title or "implement validated issue deliverables", COMMIT_TITLE_CHARS - len(prefix))
-    summary = " ".join(str((active.get("last_result") or {}).get("summary") or "").split())
-    # Remove only explicit state statements, including a final semicolon clause. Mentions
-    # such as "Suggested commit message points" carry content the owner asked to retain.
-    sentences = []
-    stale_state = (r"(?:(?:the )?(?:changes|worktree) (?:are|is|remain|remains) (?:uncommitted|not committed)"
-                   r"|nothing (?:is|was|has been) committed|no commit (?:is|was|has been) made)")
-    for sentence in re.split(r"(?<=[.!?])\s+", summary):
-        stale = re.search(r"(?:^|;\s*)" + stale_state + r"[.!?]?$", sentence, re.I)
-        if stale:
-            ending = sentence[-1] if sentence.endswith((".", "!", "?")) else ""
-            sentence = sentence[:stale.start()].rstrip()
-            if sentence:
-                sentence += ending
-        if sentence:
-            sentences.append(sentence)
-    summary = " ".join(sentences)
     paragraphs = [prefix + what]
-    if summary:
-        paragraphs.append(textwrap.fill(summary, 72, break_long_words=False, break_on_hyphens=False))
+    body = summary_body(str((active.get("last_result") or {}).get("summary") or ""))
+    if body:
+        paragraphs.append(body)
     paragraphs.append(f"Linear-Issue: {issue}")
     return "\n\n".join(paragraphs)
 
@@ -2254,7 +2297,10 @@ class Runner:
                 "In `deliverables`, list first the files the issue or the guidance asks the owner to look at (figures, "
                 "reports, tables in the artifacts directory), then each other file the owner should review, with a "
                 "short description; paths inside the worktree or the artifacts directory, or [] when there are none. "
-                "Leave source uncommitted. No Linear mutations, commits, push, merge or nested dispatch. "
+                "Leave your source changes in the worktree for the controller to commit. "
+                "No Linear mutations, commits, push, merge or nested dispatch. "
+                "Your result summary becomes the commit body: describe the change and its evidence, and do not "
+                "state whether the worktree is committed. "
                 f"Artifacts: {active['run_dir']}. Report an empty commit field and any unmet criterion honestly.")
 
     def verify_contract(self, active):
@@ -2352,7 +2398,9 @@ class Runner:
                 "problem. For each unmet criterion, check the whole criterion across the issue's work, not only the "
                 "files, tests or lines the reviewer names; fix every instance you find, and list in your notes what "
                 "you checked and what you changed. Change only what the unmet criteria need; do not expand scope, "
-                "change the acceptance criteria, commit, push or mutate Linear. Update your notes and deliverables "
+                "change the acceptance criteria, commit, push or mutate Linear. Your result summary becomes the body of the "
+                "repair's commit: describe the repair and its evidence, and do not state whether the worktree is committed. "
+                "Update your notes and deliverables "
                 "where a finding concerns them. Return the readiness schema with evidence for every criterion, or blocked "
                 "when a finding cannot be fixed within the issue's scope."
                 + (" The owner's note for this repair is among the operator recovery notes below."

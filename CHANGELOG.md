@@ -15,6 +15,20 @@ its tier. The release procedure is in the README ("Releases").
 
 ## Unreleased
 
+The controller's commit body keeps the worker's summary as the worker wrote it, in two ways that 3.5.3
+did not (W-947). It also drops a commit-state phrase at the end of a sentence, such as ", uncommitted in
+the worktree", ", uncommitted on runner/x (base 770be92)" or " and left uncommitted", and keeps the rest of
+that sentence; a phrase in the middle of a sentence and other mentions of commits stay. And the body keeps
+the summary's paragraphs, separated by a blank line, and its Markdown bullets, each on its own line, wrapped
+at 72 characters within each paragraph or bullet; 3.5.3 joined them into one paragraph. The worker prompt
+(`prompts/generic.md` and the implement and repair task text) now says that the summary becomes the commit
+body and asks the worker not to state whether the worktree is committed. The commit title, the
+`Linear-Issue:` trailer and the review-fix title are unchanged.
+
+**Project impact:** none; existing configurations need no change. A batch adopts the change by pinning the new release.
+
+**Canary tier:** canary batch; the engine's commit-body construction and the worker prompts change.
+
 ## v3.5.3 — 2026-11-09
 
 The Claude reviewer prompt builds its list of permitted Git commands from the same tuple as
