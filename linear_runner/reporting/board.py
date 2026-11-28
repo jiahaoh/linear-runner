@@ -20,8 +20,9 @@ took minutes (W-721).
 Per issue: ``stage`` is ``done``, ``deferred``, ``queued`` or the step of the active issue;
 ``summary`` is the accepted result's summary for a done issue (``null`` when the state was
 written before the history kept it) and the latest result's for an active or set-aside one;
-``repairs`` is the repair count of the state for an active or set-aside issue and the report's
-count of finished repair attempts for a done one.
+``repairs`` is the repair count of the state for an active or set-aside issue (validation and
+review repairs together, W-913; a stop that spent a counter names it in the batch ``error``) and
+the report's count of finished repair attempts for a done one.
 """
 from __future__ import annotations
 

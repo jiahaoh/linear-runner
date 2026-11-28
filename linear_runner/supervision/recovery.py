@@ -26,9 +26,10 @@ import tempfile
 
 from linear_runner.config import live_child, pid_alive, write_json
 from linear_runner.engine import intake as intake_module
-from linear_runner.engine.runner import (CONTRACT_RELATIONS, contract_fields, git, fingerprint,
-                                         issue_contract, now, publication_form, published_issue, review_criteria,
-                                         review_repair_waiting, run_id, validate_review_result)
+from linear_runner.engine.runner import (CONTRACT_RELATIONS, blocked_repair_kind, contract_fields, git, fingerprint,
+                                         issue_contract, now, publication_form, published_issue, repair_counts,
+                                         repair_limits, repair_usage, review_criteria, review_repair_waiting, run_id,
+                                         validate_review_result)
 
 LOG_NAME = "recovery-log.jsonl"
 # What repin-config may never change: these define the batch; changing them needs a new batch.
@@ -194,8 +195,15 @@ def repair_outcome(state):
     return "blocked" if blocked is not None and blocked == state["active"].get("repairs") else "interrupted"
 
 
-def _repairs_left(runner, active):
-    return runner.policy["phases"]["max_repairs"] - active.get("repairs", 0)
+def _repairs_left(runner, active, kind="validation"):
+    """Repairs left on ``kind``'s counter (W-913): ``validation`` (``max_repairs``) or ``review``."""
+    return repair_limits(runner.policy)[kind] - repair_counts(active)[kind]
+
+
+def _counters(runner, active):
+    """Both counters' use, for a recovery's record: ``{"validation": [used, limit], "review": [...]}``."""
+    counts, limits = repair_counts(active), repair_limits(runner.policy)
+    return {kind: [counts[kind], limits[kind]] for kind in ("validation", "review")}
 
 
 def recover_resume(runner, *, reason, authorized_by, then="continue", note_file=None, repin=False, issue=None):
@@ -211,13 +219,17 @@ def recover_resume(runner, *, reason, authorized_by, then="continue", note_file=
         if active["step"] == "repair" and review_repair_waiting(active):
             # A `recover repair` stopped before its repair was dispatched (no slot used).
             details["repair_retry"] = {"repairs_used": active["repairs"],
-                                       "max_repairs": runner.policy["phases"]["max_repairs"], "review_repair": True}
+                                       "max_repairs": runner.policy["phases"]["max_repairs"], "review_repair": True,
+                                       "counters": _counters(runner, active)}
         elif active["step"] == "repair" and (active.get("held_result") or {}).get("phase") == "repair":
             # A ready repair kept by `recover budget` (then cancelled): it is validated, not rerun.
             details["held_result"] = active["held_result"]
         elif active["step"] == "repair":
-            name, left = active["issue_id"], _repairs_left(runner, active)
-            limit = runner.policy["phases"]["max_repairs"]
+            # A note-based retry takes a slot of the counter of the repair that finished blocked.
+            kind = blocked_repair_kind(active)
+            name, left = active["issue_id"], _repairs_left(runner, active, kind)
+            limit = repair_limits(runner.policy)[kind]
+            noun = "repairs" if kind == "validation" else "review repairs"
             if repair_outcome(runner.state) == "interrupted":
                 raise RecoveryError(f"The repair of {name} was interrupted and consumed its slot, so it cannot be "
                                     "resumed. `recover revalidate` re-runs the checks on the current source without "
@@ -227,12 +239,15 @@ def recover_resume(runner, *, reason, authorized_by, then="continue", note_file=
                     f"The repair of {name} finished with status blocked, so a plain resume would only repeat it. "
                     "Use `recover revalidate` to re-run the checks without a model after fixing their "
                     "configuration or environment (no repair slot is used), or `recover resume --note-file F` "
-                    f"to give the worker a note for one more repair ({left} of {limit} repairs left)")
+                    f"to give the worker a note for one more repair ({left} of {limit} {noun} left)")
             if left <= 0:
-                raise RecoveryError(f"The repair of {name} finished with status blocked and all {limit} repairs are "
-                                    "used; `recover revalidate` re-runs the checks without a model, or `recover "
-                                    "defer` sets the issue aside")
-            details["repair_retry"] = {"repairs_used": active["repairs"], "max_repairs": limit}
+                raise RecoveryError(f"The repair of {name} finished with status blocked and all {limit} {noun} are "
+                                    f"used ({repair_usage(active, runner.policy, kind)}); `recover revalidate` re-runs "
+                                    "the checks without a model, or `recover defer` sets the issue aside")
+            details["repair_retry"] = {"repairs_used": active["repairs"],
+                                       "max_repairs": runner.policy["phases"]["max_repairs"]}
+            if kind == "review" or active.get("review_repairs"):
+                details["repair_retry"].update(counter=kind, counters=_counters(runner, active))
     elif runner.state.get("phase") != "paused":
         raise RecoveryError("Nothing to resume: no active issue and the controller is not paused")
     active = runner.state.get("active")
@@ -264,7 +279,8 @@ def recover_revalidate(runner, *, reason, authorized_by, then="continue"):
                "repair": repair_outcome(runner.state) if active["step"] == "repair" else None,
                "previous_validation": active["validation_dir"],
                "previously_failing": [r.get("name") for r in records if not check_passed(r)],
-               "repairs_used": active.get("repairs", 0), "max_repairs": runner.policy["phases"]["max_repairs"]}
+               "repairs_used": active.get("repairs", 0), "max_repairs": runner.policy["phases"]["max_repairs"],
+               "counters": _counters(runner, active)}
     return _record(runner, "revalidate", reason=reason, authorized_by=authorized_by, then=then, details=details)
 
 
@@ -350,16 +366,20 @@ def recover_repair(runner, *, reason, authorized_by, then="continue", note_file=
                             f"needs the review step after a blocked review; {name} is at step {step!r}.{hint}")
     if active.get("budget_exceeded"):
         raise RecoveryError("A soft-budget checkpoint needs `recover budget` with an explicit allowance")
-    left, limit = _repairs_left(runner, active), runner.policy["phases"]["max_repairs"]
+    # A review repair takes a slot of its own counter, never one of the validation repairs (W-913).
+    left, limit = _repairs_left(runner, active, "review"), repair_limits(runner.policy)["review"]
     if left <= 0:
-        raise RecoveryError(f"All {limit} repairs of {name} are used, so the review's findings cannot go back to the "
-                            "worker; `recover review` re-runs only the review, or `recover defer` sets the issue aside")
+        raise RecoveryError(f"All {limit} review repairs of {name} are used ({repair_usage(active, runner.policy, 'review')}), "
+                            "so the review's findings cannot go back to the worker; `recover review` re-runs only the "
+                            "review, or `recover defer` sets the issue aside")
     runner.verify_frozen(active)
     review = blocked_review(runner, active)
     identifier = "R-" + run_id()
     details = {"id": identifier, "issue": name, "step": step, "commit": active["commit"],
                "starting_commit": active["starting_commit"], "session_id": active.get("session_id"),
-               "review": review, "repairs_used": active.get("repairs", 0), "max_repairs": limit}
+               "review": review, "repairs_used": active.get("repairs", 0),
+               "max_repairs": runner.policy["phases"]["max_repairs"], "max_review_repairs": limit,
+               "counter": "review", "counters": _counters(runner, active)}
     if repin:
         details["contract"] = _repin(runner, active, identifier)
     if note_file:

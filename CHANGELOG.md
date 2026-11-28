@@ -15,6 +15,8 @@ its tier. The release procedure is in the README ("Releases").
 
 ## Unreleased
 
+## v3.5.4 — 2026-11-27
+
 The controller's commit body keeps the worker's summary as the worker wrote it, in two ways that 3.5.3
 did not (W-947). It also drops a commit-state phrase at the end of a sentence, such as ", uncommitted in
 the worktree", ", uncommitted on runner/x (base 770be92)" or " and left uncommitted", and keeps the rest of
@@ -39,6 +41,28 @@ and `href` name different issues, or that has no `label`, is left as it is.
 **Project impact:** none; existing configurations need no change. A batch adopts the change by pinning the new release.
 
 **Canary tier:** canary batch; the publish path's read-back comparison changes.
+
+Validation repairs and review repairs have separate counters, so a blocked review's findings always have a
+repair slot (W-913). Validation repairs, the repairs of failing checks, keep `max_repairs` (2). Review repairs,
+the repairs that `recover repair` records and their note-based retry, take a slot of the new
+`max_review_repairs` in `registry/phases.json` (default 1, at most 2) and none of `max_repairs`; a repair of
+failing checks takes a validation slot also when it follows a review repair. On W-891 both shared slots went
+to validation repairs and the review's three findings had none left. `active.repairs` still numbers every
+repair of both kinds, so the single escalation after any earlier repair and low-risk review eligibility are
+unchanged; the new count is `active.review_repairs_used` (`active.review_repairs` stays the list of `recover
+repair` requests). A state written by 3.5.3 loads as it is: its review repairs are the slots its `recover
+repair` requests recorded. The stop, the validation comment ("starting validation repair 1 of 2"), the
+blocked comment's recovery steps, `recover repair`'s and `recover resume`'s refusals, `status`, `wait`'s paused
+report and each repair's stage and `session.json` (`repair_counter`) name the counter and its use, for example
+"validation repairs 2 of 2" or "review repairs 1 of 1". A note-based retry of a review repair that finished
+blocked now needs a review slot, so with the default of 1 it is refused, where 3.5.3 allowed it while a
+shared slot was left.
+
+**Project impact:** none; existing configurations need no change. `registry/phases.json` gains
+`max_review_repairs`, which changes configuration fingerprints, and `validate-config` refuses a value above 2.
+A batch adopts the change by pinning the new release.
+
+**Canary tier:** canary batch; the engine's repair limits, recovery and their messages change.
 
 ## v3.5.3 — 2026-11-09
 

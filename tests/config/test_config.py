@@ -356,6 +356,29 @@ class LayeredConfigTests(unittest.TestCase):
                     self.assertNotEqual(status, 0)
                     self.assertIn("checks[1].timeout_seconds: 10801 exceeds the registry maximum 10800", err)
 
+    def test_validate_config_accepts_max_review_repairs_up_to_two_and_refuses_three(self):
+        # W-913: review repairs have their own counter beside max_repairs, default 1 and at most 2.
+        self.assertEqual(json.loads((ROOT / "registry" / "phases.json").read_text())["max_review_repairs"], 1)
+        loaded = load_config(ROOT / "examples/home/batches/example.json", ROOT / "examples/home")
+        self.assertEqual((loaded["policy"]["phases"]["max_repairs"], loaded["policy"]["phases"]["max_review_repairs"]),
+                         (2, 1))
+        for value in (0, 2, 3):
+            with self.subTest(value=value):
+                root = self.root / f"review-repairs-{value}"
+                root.mkdir()
+                registry = copy.deepcopy(TEST_REGISTRY)
+                registry["phases"]["max_review_repairs"] = value
+                home, path = make_home(root, self.repo, registry=registry)
+                report, status, err = self.validate(path, home)
+                if value <= 2:
+                    self.assertEqual(status, 0, err)
+                    self.assertEqual(load_config(path, home)["policy"]["phases"]["max_review_repairs"], value)
+                else:
+                    self.assertIsNone(report)
+                    self.assertNotEqual(status, 0)
+                    self.assertIn("max_review_repairs", err)
+                    self.assertIn("<= 2", err)
+
     def test_a_check_may_set_and_unset_its_own_environment_but_not_the_same_name(self):
         # W-524: validate-config lists both keys (with ${name} substitution) and refuses a name in both.
         base = {"kind": "code", "inputs": ["src/*"], "cwd": ".", "command": ["${python}", "-c", "pass"]}

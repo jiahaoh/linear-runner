@@ -30,6 +30,7 @@ from linear_runner.supervision.recovery import RecoveryError, verify_log
 from linear_runner.supervision.rules import RuleError, evaluate, parse_rules
 from linear_runner import cli as cli_module
 from linear_runner.engine import runner as runner_module
+from linear_runner.reporting import board as board_module
 from linear_runner.cli import main
 from linear_runner.engine.runner import Runner, git, project_lock, review_criteria, write_json
 from linear_runner.supervision.supervisor import SupervisorRefused, supervise
@@ -1113,9 +1114,10 @@ class ReviewRepairTests(Harness):
         self.pause_at_blocked_review()
         path = self.state_dir / "state.json"
         saved = json.loads(path.read_text())
-        # No repair slot left.
-        state = copy.deepcopy(saved); state["active"]["repairs"] = 2; path.write_text(json.dumps(state))
-        with self.assertRaisesRegex(RecoveryError, "All 2 repairs of DEV-1 are used.*recover review.*recover defer"):
+        # No review repair slot left (W-913: validation repairs take none of them).
+        state = copy.deepcopy(saved); state["active"].update(repairs=2, review_repairs_used=1)
+        path.write_text(json.dumps(state))
+        with self.assertRaisesRegex(RecoveryError, "All 1 review repairs of DEV-1 are used.*recover review.*recover defer"):
             self.recover("repair")
         # A pending soft-budget checkpoint.
         state = copy.deepcopy(saved); state["active"]["budget_exceeded"] = {"phase": "review"}
@@ -1260,6 +1262,222 @@ class ReviewRepairTests(Harness):
 
 EMPTY_CHECK = {"name": "pytest-extended", "kind": "code", "tier": "default", "inputs": ["README.md"], "cwd": ".",
                "command": ["${python}", "-c", "raise SystemExit(5)"]}
+
+
+class RepairCounterTests(Harness):
+    """Validation repairs (``max_repairs``) and review repairs (``max_review_repairs``) on separate
+    counters (W-913). The ``environment`` check fails with the exit code the flag file holds
+    (missing: 1), so each repair hook picks the next validation's outcome; its inputs include
+    ``DEV-1.txt``, which every implementation and repair rewrites, so no passing record is reused."""
+
+    def setUp(self):
+        super().setUp()
+        self.flag = self.root / "environment-exit-code"
+        self.setUp_checks()
+        self.reviews, self.blocking_reviews = 0, 1
+        self.hooks[("DEV-1", "review")] = self.review
+
+    def setUp_checks(self):
+        path = self.home / "projects" / "fixture.json"
+        project = json.loads(path.read_text())
+        project["checks"].append({"name": "environment", "kind": "code", "tier": "default",
+                                  "inputs": ["README.md", "DEV-1.txt"], "cwd": ".",
+                                  "command": ["${python}", "-c", ENV_CHECK, str(self.flag)]})
+        path.write_text(json.dumps(project))
+
+    def rebuild(self, registry, batch=None):
+        self.home, self.batch = make_home(self.root, self.repo, registry=registry, batch=dict(
+            {"issues": ["DEV-1", "DEV-2", "DEV-3"], "terminal_issue": "DEV-3"}, **(batch or {})))
+        self.setUp_checks()
+
+    def review(self, result):
+        """The first ``blocking_reviews`` reviews block with an unmet criterion; later ones accept."""
+        self.reviews += 1
+        if self.reviews <= self.blocking_reviews:
+            result["status"] = "blocked"
+            for entry in result["acceptance"]:
+                entry.update(satisfied=False, evidence="The reviewer found a defect in the committed work")
+
+    def repairs(self, *outcomes):
+        """Each repair, in order, leaves the next check exit code (0 passes), or ``"blocked"``."""
+        outcomes = iter(outcomes)
+        def hook(result):
+            outcome = next(outcomes)
+            if outcome == "blocked":
+                self.blocked()(result)
+            else:
+                self.flag.write_text(str(outcome))
+        self.hooks[("DEV-1", "repair")] = hook
+
+    def repair_sessions(self, run):
+        return [json.loads(p.read_text()) for p in Path(run).glob("repair-*/session.json")]
+
+    def validation_comments(self):
+        return [b for b, k in zip(self.linear.bodies("DEV-1"), self.linear.kinds("DEV-1")) if k == "validation"]
+
+    def test_two_validation_repairs_then_a_review_repair_on_its_own_counter(self):
+        self.repairs(2, 0, 0)  # a new failure, then passing checks; the review repair keeps them passing
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        state = self.state()
+        active = state["active"]
+        self.assertEqual((active["step"], active["repairs"], active["review_repairs_used"], state["stops"][-1]["event"]),
+                         ("review", 2, 0, "review_blocked"))
+        self.assertEqual(runner_module.repair_counts(active), {"validation": 2, "review": 0})
+        self.assertEqual([c.splitlines()[0] for c in self.validation_comments()[:2]], [
+            "1 of 2 checks failed for DEV-1; the runner is starting validation repair 1 of 2, so no action is needed yet.",
+            "1 of 2 checks failed for DEV-1; the runner is starting validation repair 2 of 2, so no action is needed yet."])
+        # 3.5.3 refused here ("All 2 repairs of DEV-1 are used"); the review counter is untouched.
+        body = self.linear.last("DEV-1", "blocked")
+        self.assertIn("as a repair that uses the next review repair slot (review repairs 0 of 1 are used so far)", body)
+        self.assertIn("recover repair --batch fixture", body)
+        record = self.recover("repair")
+        self.assertEqual((record["details"]["counter"], record["details"]["counters"], record["details"]["max_review_repairs"]),
+                         ("review", {"validation": [2, 2], "review": [0, 1]}, 1))
+        self.assertEqual(self.launch()["started"]["outcome"], "complete")
+        self.assertEqual(self.calls[:6], [("DEV-1", "implement"), ("DEV-1", "repair"), ("DEV-1", "repair"),
+                                          ("DEV-1", "review"), ("DEV-1", "repair"), ("DEV-1", "review")])
+        run = self.state()["history"][0]["run_dir"]
+        counters = sorted((s.get("repair_source") or "", s["repair_counter"]["text"]) for s in self.repair_sessions(run))
+        self.assertEqual(counters, [("", "validation repairs 1 of 2"), ("", "validation repairs 2 of 2"),
+                                    ("review", "review repairs 1 of 1")])
+        [review_repair] = [s for s in self.repair_sessions(run) if s.get("repair_source") == "review"]
+        self.assertEqual(review_repair["repair_counter"],
+                         {"counter": "review", "used": 1, "limit": 1, "text": "review repairs 1 of 1"})
+        self.assertIn("It needed 3 repairs, 1 of them for findings of the independent review",
+                      self.linear.last("DEV-1", "done"))
+
+    def test_a_review_repair_takes_no_validation_slot(self):
+        self.flag.write_text("0")
+        self.repairs(3, 0)  # the review repair breaks a check; the validation repair after it fixes it
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        self.recover("repair")
+        self.assertEqual(self.launch()["started"]["outcome"], "complete")
+        self.assertEqual(self.calls[:5], [("DEV-1", "implement"), ("DEV-1", "review"), ("DEV-1", "repair"),
+                                          ("DEV-1", "repair"), ("DEV-1", "review")])
+        self.assertEqual(self.validation_comments()[-2].splitlines()[0],
+                         "1 of 2 checks failed for DEV-1; the runner is starting validation repair 1 of 2, so no action "
+                         "is needed yet.")
+        sessions = self.repair_sessions(self.state()["history"][0]["run_dir"])
+        by_counter = {s["repair_counter"]["counter"]: s for s in sessions}
+        self.assertEqual(by_counter["validation"]["repair_counter"]["text"], "validation repairs 1 of 2")
+        self.assertEqual(by_counter["review"]["repair_counter"]["text"], "review repairs 1 of 1")
+        # The single escalation still follows any earlier repair, here the review repair.
+        self.assertNotEqual(by_counter["review"]["selection"]["profile"], "Deep")
+        self.assertEqual(by_counter["validation"]["selection"]["profile"], "Deep")
+
+    def test_a_review_repair_after_a_validation_repair_escalates_and_both_count_for_low_risk_review(self):
+        registry = copy.deepcopy(TEST_REGISTRY)
+        registry["profiles"]["review_routing"] = {"light_review": {
+            "profile": "Economy", "issue_profiles": ["Economy", "Standard"], "task_kinds": ["Implementation"],
+            "max_changed_files": 8, "max_changed_lines": 300, "max_repairs": 1, "opt_out_labels": ["Full review"],
+            "gate_labels": ["Human gate"]}}
+        self.rebuild(registry, batch={"context_controls": {"low_risk_review": True}})
+        self.repairs(0, 0)
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        active = self.state()["active"]
+        self.assertEqual(runner_module.repair_counts(active), {"validation": 1, "review": 0})
+        self.assertNotIn("escalation", active)
+        self.assertFalse([f for f in active["review_risk"]["failed"] if "repair(s)" in f])
+        self.recover("repair", then="stop")
+        self.blocking_reviews = 2  # the fresh review blocks too, so the state of the review repair stays
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        active = self.state()["active"]
+        self.assertEqual(self.calls, [("DEV-1", "implement"), ("DEV-1", "repair"), ("DEV-1", "review"),
+                                      ("DEV-1", "repair"), ("DEV-1", "review")])
+        self.assertEqual((active["repairs"], runner_module.repair_counts(active)), (2, {"validation": 1, "review": 1}))
+        self.assertEqual((active["escalation"], active["escalation_reason"]),
+                         ("Deep", "A prior bounded repair was used before this repair of the review findings"))
+        self.assertEqual([s["profile"] for s in active["stages"] if s["phase"] == "repair"], ["Economy", "Deep"])
+        self.assertIn("2 repair(s) > 1", active["review_risk"]["failed"])  # repairs of both kinds count
+
+    def test_past_either_limit_the_refusal_names_the_spent_counter(self):
+        # A second `recover repair` with max_review_repairs 1.
+        self.flag.write_text("0")
+        self.repairs(0)
+        self.blocking_reviews = 2
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        self.recover("repair")
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        state = self.state()
+        self.assertEqual((state["active"]["step"], runner_module.repair_counts(state["active"])),
+                         ("review", {"validation": 0, "review": 1}))
+        body = self.linear.last("DEV-1", "blocked")
+        self.assertIn("Every review repair is used (review repairs 1 of 1), so the findings cannot go back", body)
+        self.assertNotIn("recover repair --batch", body)
+        with self.assertRaisesRegex(RecoveryError, r"All 1 review repairs of DEV-1 are used \(review repairs 1 of 1\)"):
+            self.recover("repair")
+
+    def test_a_third_validation_repair_is_refused_with_the_validation_counter(self):
+        self.repairs(2, 3)  # each repair leaves a new failure
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        state = self.state()
+        stop = state["stops"][-1]
+        self.assertEqual((stop["event"], stop["error"]),
+                         ("checks_failed", "Validation repair limit exhausted (validation repairs 2 of 2); failing: "
+                                           "environment"))
+        self.assertEqual(self.calls, [("DEV-1", "implement"), ("DEV-1", "repair"), ("DEV-1", "repair")])
+        self.assertIn("validation repairs 2 of 2", self.linear.last("DEV-1", "blocked"))
+        report = wait_module.report(self.state_dir, json.loads((self.state_dir / "supervisor.json").read_text()))
+        self.assertEqual((report["outcome"], report["repairs"]), ("paused", {"validation": 2, "review": 0}))
+        self.assertIn("validation repairs 2 of 2", report["reason"])
+
+    def test_a_note_based_retry_of_a_blocked_review_repair_needs_a_review_slot(self):
+        self.flag.write_text("0")
+        self.repairs("blocked")
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        self.recover("repair")
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        state = self.state()
+        self.assertEqual((state["active"]["step"], state["active"]["repair_blocked"]), ("repair", 1))
+        self.assertIn("The worker cannot try again with a note: review repairs 1 of 1 are used.",
+                      self.linear.last("DEV-1", "blocked"))
+        note = self.root / "note.md"; note.write_text("Try again.")
+        with self.assertRaisesRegex(RecoveryError, r"all 1 review repairs are used \(review repairs 1 of 1\)"):
+            self.recover("resume", note_file=str(note))
+
+    def test_a_paused_state_written_by_3_5_3_loads_and_its_review_repair_keeps_its_slot(self):
+        # One validation repair, a blocked review, then `recover repair` whose repair finished blocked:
+        # 3.5.3 counted both in `repairs` (2 of its 2 shared slots) and wrote the same state without
+        # `review_repairs_used` or the stages' `repair_counter`, which this fixture removes.
+        self.repairs(0, "blocked", 0)
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        self.recover("repair")
+        self.assertEqual(self.launch()["started"]["outcome"], "blocked")
+        path = self.state_dir / "state.json"
+        state = json.loads(path.read_text())
+        active = state["active"]
+        del active["review_repairs_used"]
+        for stage in active["stages"]:
+            stage.pop("repair_counter", None)
+        path.write_text(json.dumps(state))
+        self.assertEqual((active["step"], active["repairs"], active["repair_blocked"], active["review_repairs"][-1]["repairs"]),
+                         ("repair", 2, 2, [2]))
+        # The counts it shows: 1 validation repair of 2 and 1 review repair of 1 (2 repairs in all).
+        self.assertEqual(runner_module.repair_counts(active), {"validation": 1, "review": 1})
+        report = wait_module.report(self.state_dir, json.loads((self.state_dir / "supervisor.json").read_text()))
+        self.assertEqual((report["outcome"], report["step"], report["repairs"]),
+                         ("paused", "repair", {"validation": 1, "review": 1}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            main(["status", "--batch", str(self.batch), "--home", str(self.home)])
+        self.assertIn("Active: DEV-1 at step repair, repairs used 2 (validation repairs 1 of 2, review repairs 1 of 1)",
+                      out.getvalue())
+        config = load_config(self.batch, self.home)
+        record = board_module.record(config, cli_module.status_report(config))
+        self.assertEqual((record["issues"][0]["stage"], record["issues"][0]["repairs"]), ("repair", 2))
+        # recover: the review repair's retry has no review slot; revalidation keeps both counts.
+        note = self.root / "note.md"; note.write_text("Try again.")
+        with self.assertRaisesRegex(RecoveryError, r"all 1 review repairs are used \(review repairs 1 of 1\)"):
+            self.recover("resume", note_file=str(note))
+        self.flag.write_text("4")  # the checks fail on revalidation: a validation slot is still left
+        record = self.recover("revalidate")
+        self.assertEqual((record["details"]["repairs_used"], record["details"]["counters"]),
+                         (2, {"validation": [1, 2], "review": [1, 1]}))
+        self.assertEqual(self.launch()["started"]["outcome"], "complete")
+        self.assertEqual(self.calls[:6], [("DEV-1", "implement"), ("DEV-1", "repair"), ("DEV-1", "review"),
+                                          ("DEV-1", "repair"), ("DEV-1", "repair"), ("DEV-1", "review")])
+        sessions = self.repair_sessions(self.state()["history"][0]["run_dir"])
+        self.assertIn("validation repairs 2 of 2", [s.get("repair_counter", {}).get("text") for s in sessions])
 
 
 class RepinConfigTests(Harness):

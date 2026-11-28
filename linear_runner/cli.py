@@ -14,7 +14,7 @@ import sys
 
 from linear_runner.config import (PHASES, ConfigError, check_cpu_problem, lineage_warnings, load_config, pid_alive, pin_resolution,
                                   pinned_config, read_json, state_root, variable_overrides, write_json, write_resolved)
-from linear_runner.engine.runner import LockBusy, Runner, now, project_lock
+from linear_runner.engine.runner import LockBusy, Runner, now, project_lock, repair_usage
 from linear_runner.linear.client import LinearClient
 
 
@@ -239,8 +239,8 @@ def status_summary(config, report):
     snapshot = Path(config["state_dir"]) / "snapshot.json"
     waiting = (read_json(snapshot).get("waiting") or {}) if snapshot.exists() else {}
     lines = [f"Batch {config['batch_id']}: phase {report.get('phase')}",
-             (f"Active: {active['issue_id']} at step {active.get('step')}, repairs used {active.get('repairs', 0)}"
-              if active else "Active: none"),
+             (f"Active: {active['issue_id']} at step {active.get('step')}, repairs used {active.get('repairs', 0)} "
+              f"({repair_usage(active, config['policy'])})" if active else "Active: none"),
              f"Done ({len(done)}): {', '.join(done) or 'none'}",
              f"Remaining ({len(remaining)}): {', '.join(remaining) or 'none'}"]
     if deferred:

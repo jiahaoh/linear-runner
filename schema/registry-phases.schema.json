@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Phase budget and limit registry",
-  "description": "Soft per-phase usage budgets, model-call timeouts, the shared repair limit and the per-check timeout.",
+  "description": "Soft per-phase usage budgets, model-call timeouts, the validation and review repair limits and the per-check timeout.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["phases", "max_repairs", "check_timeout_seconds"],
+  "required": ["phases", "max_repairs", "max_review_repairs", "check_timeout_seconds"],
   "properties": {
     "notes": {"type": "array", "items": {"type": "string"}},
     "phases": {
@@ -17,7 +17,8 @@
         "review": {"$ref": "#/$defs/phase"}
       }
     },
-    "max_repairs": {"type": "integer", "minimum": 0, "maximum": 2},
+    "max_repairs": {"description": "Repairs of failing checks (validation repairs) per issue.", "type": "integer", "minimum": 0, "maximum": 2},
+    "max_review_repairs": {"description": "Repairs of a blocked review's findings (recover repair) per issue, on a counter of their own.", "type": "integer", "minimum": 0, "maximum": 2},
     "check_timeout_seconds": {"$ref": "#/$defs/positive"},
     "max_check_timeout_seconds": {"description": "The largest timeout_seconds a project check may set; absent: check_timeout_seconds.", "$ref": "#/$defs/positive"},
     "max_timeout_seconds": {"description": "The largest phase timeout a batch may set for a named issue (batch phase_overrides).", "$ref": "#/$defs/positive"},

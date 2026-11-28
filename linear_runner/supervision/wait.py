@@ -18,7 +18,8 @@ has not reported yet, ``wait`` and ``watch`` wait for that supervisor (W-438).
 
 Outcomes and exit codes: ``complete`` 0 (every allowlisted issue is Done), ``checkpoint`` 3 (a
 planned checkpoint or a requested stop, between issues), ``paused`` 4 (a recorded stop that
-needs a recovery; the report names the issue, the step, the stop class and the reason),
+needs a recovery; the report names the issue, the step, the stop class and the reason, and the
+repairs the paused active issue used on each counter),
 ``partial`` 5 (no further issue is ready: some are deferred or wait on prerequisites) and
 ``failed`` 1 (the supervisor refused to start or ended without recording an outcome).
 """
@@ -29,6 +30,7 @@ from pathlib import Path
 import time
 
 from linear_runner.config import pid_alive, read_json
+from linear_runner.engine.runner import repair_counts
 from linear_runner.supervision.supervisor import STATUS_NAME
 
 POLL_SECONDS = 10
@@ -102,6 +104,11 @@ def report(root, status):
         record.update(issue=stop.get("issue"), step=stop.get("step"),
                       stop_class=stop.get("class") or status.get("classification"),
                       reason=stop.get("error") or status.get("error"), stop=status.get("stop"))
+        active = state.get("active") or {}
+        if active.get("issue_id") and active.get("issue_id") == stop.get("issue"):
+            # The repairs the paused issue used on each counter (W-913); a stop since 3.5.4 also
+            # names the spent counter and its limit in ``reason``.
+            record["repairs"] = repair_counts(active)
     elif outcome == "failed":
         record["reason"] = status.get("error") or ("the supervisor's process is gone and it recorded no outcome; "
                                                    f"see {root / 'supervisor.log'}")

@@ -799,6 +799,50 @@ def review_repair_waiting(active):
     return bool(request) and request.get("repair") is None and active.get("step") == "repair"
 
 
+def repair_counts(active):
+    """The repairs ``active`` used, by counter: ``{"validation": n, "review": m}`` (W-913).
+
+    ``repairs`` counts every repair of either kind (its slot number; the single escalation and
+    low-risk review eligibility read it). ``review_repairs_used`` counts the repairs of a blocked
+    review's findings (``recover repair`` and its note-based retry). A state written before 3.5.4
+    has no ``review_repairs_used``: its review repairs are the slots its ``recover repair``
+    requests recorded, which took slots of ``repairs`` then."""
+    active = active or {}
+    review = active.get("review_repairs_used")
+    if review is None:
+        review = sum(len(r.get("repairs") or []) for r in active.get("review_repairs") or [])
+    return {"validation": (active.get("repairs") or 0) - review, "review": review}
+
+
+def repair_limits(policy):
+    """``{"validation": max_repairs, "review": max_review_repairs}`` of the phase registry."""
+    phases = policy["phases"]
+    return {"validation": phases["max_repairs"], "review": phases.get("max_review_repairs", 1)}
+
+
+def repair_usage(active, policy, kind=None):
+    """The counter ``kind`` named with its use, "validation repairs 2 of 2", or both counters."""
+    counts, limits = repair_counts(active), repair_limits(policy)
+    return ", ".join(f"{name} repairs {counts[name]} of {limits[name]}"
+                     for name in ((kind,) if kind else ("validation", "review")))
+
+
+def repair_slots(active, policy):
+    """Each counter's ``[used, limit]`` and the counter of the latest repair (``last``), as the
+    blocked comment's recovery steps read them (``messages.recovery_steps``)."""
+    counts, limits = repair_counts(active), repair_limits(policy)
+    return {"validation": [counts["validation"], limits["validation"]],
+            "review": [counts["review"], limits["review"]], "last": blocked_repair_kind(active)}
+
+
+def blocked_repair_kind(active):
+    """The counter of ``active``'s latest dispatched repair: ``review`` when it repaired the
+    findings of the latest ``recover repair`` request, else ``validation``."""
+    request = review_repair_request(active)
+    return "review" if request and request.get("repair") is not None \
+        and request.get("repair") == active.get("repairs") else "validation"
+
+
 class Runner:
     def __init__(self, config, linear=None):
         self.config = config
@@ -1550,7 +1594,7 @@ class Runner:
         phase = (active.get("budget_exceeded") or {}).get("phase") or drafts.get("phase")
         return messages.blocked(self.ctx, issue=stop["issue"], classification=stop["class"], event=stop["event"],
                                 error=stop["error"], step=stop["step"], phase=phase, result=active.get("last_result"),
-                                repairs=active.get("repairs"),
+                                repairs=active.get("repairs"), counts=repair_slots(active, self.policy) if active else None,
                                 who=who, draft=held["text"] if held else None, draft_problem=rejected.get("problem"),
                                 draft_path=rejected.get("path"),
                                 evidence_paths=[active.get("run_dir"), drafts.get("attempt"), self.root / "state.json"],
@@ -1622,9 +1666,10 @@ class Runner:
             time.sleep(min(1, remaining))
 
     def model_phase(self, active, phase, prompt, *, resume=None, writable=True, result_schema=None, session_meta=None,
-                    repair_source=None):
+                    repair_source=None, repair_counter=None):
         """Run one model phase of ``active``. ``repair_source`` ("review") marks a repair of an
-        independent review's findings (``recover repair``) in the stage and ``session.json``."""
+        independent review's findings (``recover repair``) in the stage and ``session.json``;
+        ``repair_counter`` names the repair's counter and its use there (W-913)."""
         if self.allowed_phases is not None and phase not in self.allowed_phases:
             raise RuntimeError(f"The recorded recovery does not authorize a {phase} model phase")
         prompt += "\n\n" + REPOSITORY_PRECEDENCE + " " + CONTROLLER_RECORD + operator_notes(active, phase)
@@ -1638,7 +1683,8 @@ class Runner:
             # What ran at each stage, for the Linear comments (model, effort, backend and source).
             active.setdefault("stages", []).append(
                 {k: selection[k] for k in ("phase", "profile", "backend", "model", "effort", "model_source")}
-                | {"attempt": str(attempt), "at": now()} | ({"repair_source": repair_source} if repair_source else {}))
+                | {"attempt": str(attempt), "at": now()} | ({"repair_source": repair_source} if repair_source else {})
+                | ({"repair_counter": repair_counter} if repair_counter else {}))
             if retry_record is not None:
                 retry_record["retry_attempt"] = str(attempt)
                 retry_record["started_at"] = now()
@@ -1668,6 +1714,8 @@ class Runner:
                         meta["handoff"] = session_meta
                     if repair_source:
                         meta["repair_source"] = repair_source
+                    if repair_counter:
+                        meta["repair_counter"] = repair_counter
                     if retry_record is not None:
                         meta["capacity_retry"] = copy.deepcopy(retry_record)
                     captured = events
@@ -2500,8 +2548,14 @@ class Runner:
             # A check left unrun after a default failure (W-552) is no failure of its own.
             failures = [c for c in records if not check_passed(c) and not check_deferred(c)]
             failure_key =hashlib.sha256(json.dumps([(c["name"], c["key"], c["exit_code"]) for c in failures]).encode()).hexdigest()
-            if active.get("failure_key") == failure_key or active["repairs"] >= self.policy["phases"]["max_repairs"]:
-                raise IssueBlocked("Repeated unchanged failure or repair limit exhausted; failing: "
+            # Validation repairs have their own slots; a review repair took none of them (W-913).
+            if repair_counts(active)["validation"] >= repair_limits(self.policy)["validation"]:
+                raise IssueBlocked("Validation repair limit exhausted ("
+                                   + repair_usage(active, self.policy, "validation") + "); failing: "
+                                   + ", ".join(c["name"] for c in failures), "checks_failed")
+            if active.get("failure_key") == failure_key:
+                raise IssueBlocked("Repeated unchanged failure after a repair ("
+                                   + repair_usage(active, self.policy, "validation") + "); failing: "
                                    + ", ".join(c["name"] for c in failures), "checks_failed")
             active["failure_key"] = failure_key
             self.repair(active, issue, records=records)
@@ -2645,15 +2699,18 @@ class Runner:
         without it this is an owner-authorized repair: the retry of a repair that finished
         blocked (``recover resume --note-file``), or the repair of a blocked review's findings
         that ``recover repair`` recorded (``review_repair_request``; its retry repeats those
-        findings). Either way the repair takes the next slot of the shared ``max_repairs``
-        budget, runs in the worker's issue session under the same session rules, and after an
-        unsuccessful repair the single escalation applies.
+        findings). A repair of the review's findings takes a slot of ``max_review_repairs``, any
+        other a slot of ``max_repairs`` (W-913); ``repairs`` numbers every repair of both kinds.
+        Either way it runs in the worker's issue session under the same session rules, and after
+        any earlier repair the single escalation applies.
         """
-        if active["repairs"] >= self.policy["phases"]["max_repairs"]:
-            raise IssueBlocked("Repair limit exhausted", "checks_failed")
         request = review_repair_request(active) if records is None else None
         if request is not None and request.get("repair") not in (None, active["repairs"]):
             request = None  # a later check repair is being retried, not the review repair
+        kind = "review" if request is not None else "validation"
+        if repair_counts(active)[kind] >= repair_limits(self.policy)[kind]:
+            raise IssueBlocked(f"{kind.capitalize()} repair limit exhausted ({repair_usage(active, self.policy, kind)})",
+                               "checks_failed")
         if request is not None:
             # Built first: a missing or changed review result stops before a slot is used.
             task = self.review_repair_prompt(active, request)
@@ -2673,7 +2730,9 @@ class Runner:
             active["escalation_reason"] = ("A prior bounded repair was used before this repair of the review findings"
                                            if request is not None else "A prior bounded repair did not satisfy checks")
             escalated = True
+        used = repair_counts(active)
         active["repairs"] += 1; active["step"] = "repair"; active.pop("repair_retry", None)
+        active["review_repairs_used"] = used["review"] + (1 if kind == "review" else 0)
         if request is not None:
             request["repair"] = active["repairs"]
             request.setdefault("repairs", []).append(active["repairs"])
@@ -2681,12 +2740,15 @@ class Runner:
         if records is not None:
             stage = resolve_profile(self.config, active["issue"], "repair", active.get("escalation"))
             self.emit(issue, "validation", messages.validation(self.ctx, issue=issue, records=records, passed=False,
-                                                               repair=active["repairs"], directory=active["validation_dir"],
+                                                               repair=repair_counts(active)["validation"],
+                                                               directory=active["validation_dir"],
                                                                repair_stage=stage, escalated=escalated),
                       dedupe=active["validation_dir"])
         resume, seed, switch = self.worker_session(active, "repair")
+        counter = {"counter": kind, "used": repair_counts(active)[kind], "limit": repair_limits(self.policy)[kind],
+                   "text": repair_usage(active, self.policy, kind)}
         result = self.model_phase(active, "repair", seed + task, resume=resume, session_meta=switch,
-                                  repair_source="review" if request is not None else None)
+                                  repair_source="review" if request is not None else None, repair_counter=counter)
         if result.get("status") != "ready" or result.get("issue_id") != issue:
             # The repair finished (it was not interrupted): recovery offers revalidate or a
             # note-based retry for it, never a silent resume.

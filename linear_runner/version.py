@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import subprocess
 
-RELEASE = "3.5.3"
+RELEASE = "3.5.4"
 
 
 def _git(root, *args):

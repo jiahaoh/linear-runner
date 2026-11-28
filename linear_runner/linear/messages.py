@@ -285,15 +285,27 @@ def own_words(*, who, result=None, draft=None, draft_problem=None, draft_path=No
     return "\n\n".join(parts)
 
 
-def recovery_steps(ctx, *, issue=None, event=None, step=None, phase=None, classification=None, repairs=None):
+def recovery_steps(ctx, *, issue=None, event=None, step=None, phase=None, classification=None, repairs=None,
+                   counts=None):
     """The exact commands to continue after a stop, each in its own bash block.
 
     At the repair step the wording depends on how the repair ended: one that finished with
     status blocked offers ``revalidate`` (the owner fixed configuration or the environment),
     ``resume --note-file`` (the worker tries again, while repairs are left) and ``defer``;
     only a truly interrupted repair is called interrupted. A blocked review offers ``repair``
-    (its findings go back to the worker, while repairs are left), ``review`` and ``defer``.
+    (its findings go back to the worker, while review repairs are left), ``review`` and ``defer``.
+
+    ``counts`` (W-913) gives each counter's use, ``{"validation": [used, limit], "review":
+    [used, limit], "last": counter of the latest repair}``; without it ``repairs`` counts
+    against the one ``max_repairs``, as before 3.5.4.
     """
+    def slots(kind):
+        """(repairs left, the counter named with its use or None) for ``kind``."""
+        if counts:
+            used, limit = counts[kind]
+            return limit - used, f"{kind} repairs {used} of {limit}"
+        return (None if repairs is None else ctx["max_repairs"] - repairs), None
+
     launch = ("Then start the batch again:", command(ctx, "launch"))
     if issue is None:
         return blocks(("Record the recovery:", command(ctx, "recover", "resume", auth=True)), launch)
@@ -303,10 +315,14 @@ def recovery_steps(ctx, *, issue=None, event=None, step=None, phase=None, classi
     if step == "repair" and event == "worker_blocked":
         items = [("If you fixed the configuration or the environment the failing checks depend on, re-run the "
                   "checks on the current source without a model (no repair slot is used):", revalidate)]
-        left = None if repairs is None else ctx["max_repairs"] - repairs
+        kind = (counts or {}).get("last") or "validation"
+        left, used = slots(kind)
         if left is None or left > 0:
             items.append(("Or, to let the worker try one more repair, give it a note (the repair uses the next "
-                          "repair slot):", command(ctx, "recover", "resume", "--note-file", "<note file>", auth=True)))
+                          + (f"{kind} repair slot; {used} are used so far):" if used else "repair slot):"),
+                          command(ctx, "recover", "resume", "--note-file", "<note file>", auth=True)))
+        elif used:
+            items[0] = (f"The worker cannot try again with a note: {used} are used. " + items[0][0], items[0][1])
         return blocks(*items, launch, aside)
     if step == "repair":
         return blocks(("An interrupted repair cannot be resumed, but you can re-run the checks on the current source "
@@ -325,20 +341,21 @@ def recovery_steps(ctx, *, issue=None, event=None, step=None, phase=None, classi
                    command(ctx, "recover", "budget", "--phase", phase or "<phase>", "--input-tokens", "<N>",
                            "--output-tokens", "<N>", "--tool-calls", "<N>", auth=True))
     elif event == "review_blocked":
-        # The reviewer's findings can go back to the worker while a repair slot is left.
-        left = None if repairs is None else ctx["max_repairs"] - repairs
+        # The reviewer's findings can go back to the worker while a review repair slot is left.
+        left, used = slots("review")
         hints = "(you can add --note-file with a note for the reviewer, or --repin-contract after clarifying a criterion)"
         review = command(ctx, "recover", "review", auth=True)
         if left is None or left > 0:
             return blocks(("If the reviewer is right, send its findings back to the worker as a repair that uses the "
-                           "next repair slot; the runner then re-runs the checks, commits the fix on top and starts a "
+                           + (f"next review repair slot ({used} are used so far)" if used else "next repair slot")
+                           + "; the runner then re-runs the checks, commits the fix on top and starts a "
                            "fresh review (you can add --note-file with a note for the worker, or --repin-contract "
                            "after clarifying a criterion):",
                            command(ctx, "recover", "repair", auth=True)),
                           (f"Or, if the reviewer is wrong or a criterion needs clarifying, re-run only the review {hints}:",
                            review), launch, aside)
-        primary = (f"Every repair is used, so the findings cannot go back to the worker; re-run only the review "
-                   f"{hints}:", review)
+        primary = ((f"Every review repair is used ({used}), so" if used else "Every repair is used, so")
+                   + f" the findings cannot go back to the worker; re-run only the review {hints}:", review)
     elif step == "review":
         primary = ("Record a review-only recovery (you can add --note-file with a note for the reviewer, or "
                    "--repin-contract after clarifying a criterion):", command(ctx, "recover", "review", auth=True))
@@ -364,7 +381,7 @@ def claude_auth_variant(error):
 
 
 def blocked(ctx, *, issue, classification, event=None, error="", step=None, phase=None, result=None, who="worker",
-            draft=None, draft_problem=None, draft_path=None, evidence_paths=(), repairs=None, stage=None):
+            draft=None, draft_problem=None, draft_path=None, evidence_paths=(), repairs=None, stage=None, counts=None):
     subject = issue or f"Batch {ctx['batch']}"
     values = {"subject": subject, "phase": phase or step or "model", "step": step or "current",
               "error": said(error, 300)}
@@ -388,7 +405,8 @@ def blocked(ctx, *, issue, classification, event=None, error="", step=None, phas
     return render("blocked", {"subject": subject, "mention": ctx["mention"], "cause": cause, "what_happened": happened,
                               "own_words": words, "needed": needed,
                               "continue_steps": recovery_steps(ctx, issue=issue, event=event, step=step, phase=phase,
-                                                               classification=classification, repairs=repairs),
+                                                               classification=classification, repairs=repairs,
+                                                               counts=counts),
                               "evidence": evidence(*evidence_paths)}, headline=classification)
 
 

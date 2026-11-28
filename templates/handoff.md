@@ -22,6 +22,6 @@ session needs, not a diary.
 * `next_steps`: the first things the next session should do, in order.
 * `evidence_paths`: saved logs or outputs worth opening, inside the artifact directory.
 
-The controller keeps the issue identity, the shared repair limit and escalation, the frozen
+The controller keeps the issue identity, the repair limits and escalation, the frozen
 source checks and usage attribution across the switch; the handoff does not change the
 acceptance criteria or scope.

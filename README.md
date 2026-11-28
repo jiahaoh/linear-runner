@@ -105,7 +105,7 @@ model does not allow) are errors.
 | `labels.json` | Task-kind labels and profile labels (exactly one of each per issue) |
 | `profiles.json` | Profile order, review floors, phase overrides, escalation target, routing version, the `review_routing` low-risk rule |
 | `pools.json` | Ordered `{backend, model, effort}` pools per task kind (or `*`), profile and phase (see "Model backends and pools") |
-| `phases.json` | Per-phase soft budgets and timeouts, the largest per-issue timeout a batch may set (`max_timeout_seconds`), the shared repair limit (≤ 2), the default and the largest per-check timeout (`check_timeout_seconds`, `max_check_timeout_seconds`), `bounded_sessions` thresholds |
+| `phases.json` | Per-phase soft budgets and timeouts, the largest per-issue timeout a batch may set (`max_timeout_seconds`), the validation and review repair limits (`max_repairs`, `max_review_repairs`, each ≤ 2), the default and the largest per-check timeout (`check_timeout_seconds`, `max_check_timeout_seconds`), `bounded_sessions` thresholds |
 | `linear.json` | Default workflow state names and whether a milestone is required |
 | `interface.json` | The runner-project interface version (see "Interface version"); not a policy layer, so a private registry cannot override it |
 
@@ -544,7 +544,7 @@ python3 runner.py watch --batch $B --timeout 1800            # one line per chan
 ```
 
 `status` prints a short summary (at most 15 lines, no issue text): the phase, the active
-issue with its step and the repairs it used, the done, remaining, deferred and waiting
+issue with its step and the repairs it used (in all, then each counter with its limit), the done, remaining, deferred and waiting
 issues, the supervisor's status and outcome, the STOP marker and a pending recovery.
 `status --json` prints the full saved state, supervisor status, launch and watchdog record.
 
@@ -565,7 +565,7 @@ Linear call (`W-442`).
 summary of the accepted result for a done issue, and of the latest result for an active or
 set-aside one; the engine keeps the accepted summary in the issue's `history` entry, and a
 batch whose state was written before that gives `null`. `repairs` is the state's repair count
-for an active or set-aside issue and the report's count of finished repair attempts for a done
+(both counters together) for an active or set-aside issue and the report's count of finished repair attempts for a done
 one. `elapsed_seconds` and `tokens` are what `report --runs` gives for the same run
 directories: the issue's time from its first invocation's start to its last one's end, and the
 totals of `input_tokens`, `cached_input_tokens`, `output_tokens` and
@@ -624,7 +624,7 @@ already stopped it returns at once, and after a relaunch you start it again.
 | --- | --- | --- |
 | `complete` | 0 | Every allowlisted issue is Done |
 | `checkpoint` | 3 | A planned checkpoint (`--stop-after`) or a requested stop, between issues |
-| `paused` | 4 | A recorded stop that needs a recovery; the report has `issue`, `step`, `stop_class` and `reason` |
+| `paused` | 4 | A recorded stop that needs a recovery; the report has `issue`, `step`, `stop_class` and `reason`, and for the active issue `repairs` (`validation`, `review`: the repairs used on each counter) |
 | `partial` | 5 | No further issue is ready: some are deferred or wait on prerequisites |
 | `failed` | 1 | The supervisor refused to start, or its process is gone without a recorded outcome |
 
@@ -1015,7 +1015,15 @@ elsewhere stops the batch for reconciliation.
    run directory. These names do not order validations within one second, so the state names
    the validation that counts: `active.validation_dir` while the issue runs and
    `history[].validation_dir` once it is Done.
-5. **Repair.** At most `max_repairs` (≤ 2) repairs, shared across resumes and profiles.
+5. **Repair.** Two counters, each shared across resumes and profiles: at most `max_repairs`
+   (2, ≤ 2) validation repairs, the repairs of failing checks, and at most `max_review_repairs`
+   (1, ≤ 2) review repairs, the repairs of a blocked review's findings that `recover repair`
+   records (and their note-based retry). A review repair takes no validation slot, and a repair
+   of failing checks takes a validation slot also when it follows a review repair (`W-913`).
+   `active.repairs` numbers every repair of both kinds and `active.review_repairs_used` counts
+   the review repairs; a state written before 3.5.4 has no `review_repairs_used`, and its review
+   repairs are the slots its `recover repair` requests recorded. Every message that says a
+   limit is spent names the counter and its use, for example "validation repairs 2 of 2".
    After an unsuccessful repair, one escalation to the registry's `escalation_profile` is
    available. An unchanged failing input stops recovery; an interrupted repair consumes
    its slot. A repair that finishes with status `blocked` also used its slot; the state
@@ -1257,7 +1265,7 @@ escalation, issue identity, frozen-source checks and per-session usage attributi
 of these hold: the issue's profile label is in `issue_profiles` (Economy, Standard) and its task
 kind in `task_kinds` (Maintenance, Implementation); it has no `opt_out_labels` ("Full review")
 or `gate_labels` ("Human gate") label and is not blocked by a batch human-gate issue; the first
-validation passed with at most `max_repairs` (0) repairs and no escalation; delivery checks
+validation passed with at most `max_repairs` (0) repairs of either kind and no escalation; delivery checks
 passed; and the committed diff has at most `max_changed_files` (8) files and
 `max_changed_lines` (300) lines. The Research, Validation and Deep review floors still apply;
 the opt-out label or a Deep profile label keeps a high-effort review. The evaluation is saved
@@ -1669,14 +1677,14 @@ If the reviewer is wrong, or a criterion was unclear and you clarify it
 same frozen commit; no model other than the reviewer runs and no repair slot is used. If
 the reviewer is right (for example it found a real defect or incomplete notes), `recover
 repair` sends its findings back to the worker. It is refused at any other step, when every
-repair is used, while a soft-budget checkpoint is pending and when the latest review saved
-no result, or one for another commit, or one without an unmet criterion or blocked status.
-It records the review result's path and SHA-256 (and the optional `--note-file`); the launch
+review repair is used (`max_review_repairs`; validation repairs do not count), while a
+soft-budget checkpoint is pending and when the latest review saved no result, or one for
+another commit, or one without an unmet criterion or blocked status. It records the review result's path and SHA-256 (and the optional `--note-file`); the launch
 that carries it out moves the active issue from `review` to `repair`
 (`active.review_repairs`), moves the Linear issue back to In Progress and runs one repair in
 the worker's issue session under the usual rules (the same session unless the bounded-session
-rules start a fresh one from a handoff, the next slot of `max_repairs`, the single escalation
-after an earlier repair, the repair budget and timeout). The repair prompt gives every unmet
+rules start a fresh one from a handoff, the next slot of `max_review_repairs`, the single
+escalation after an earlier repair of either kind, the repair budget and timeout). The repair prompt gives every unmet
 criterion with the reviewer's evidence, the reviewer's summary and limitations, and the
 owner's note, as problems the independent reviewer found in the committed work, to fix
 within the issue's scope on top of the clean committed source. It also says that the
