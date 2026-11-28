@@ -1071,10 +1071,11 @@ elsewhere stops the batch for reconciliation.
    The description is compared as Linear re-serializes it: `[x]` and `[X]` are
    equivalent (Linear writes `[X]`), emphasis markers (`*`) outside code spans are
    ignored (Linear may move or drop them next to an issue mention), and Linear's mention
-   markup for an issue (`<issue id="…" href="…/issue/W-242/…">W-242</issue>`, or a Markdown
+   markup for an issue (`<issue id="…" href="…/issue/W-242/…">W-242</issue>`, the
+   self-closing `<issue id="…" label="W-242" href="…/issue/W-242/…" />`, or a Markdown
    link to the issue) equals the plain identifier it shows (Linear links a plain identifier
    when it saves the description, `W-242`); markup whose link names another issue than its
-   text does not. Every other description byte, identity, ownership, milestone and dependency
+   text or label does not. Every other description byte, identity, ownership, milestone and dependency
    must match. The raw `issue_contract` hash is unchanged by these rules; only the
    post-acceptance comparisons apply them.
    It never closes a human gate or the project.

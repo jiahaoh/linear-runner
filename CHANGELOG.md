@@ -29,6 +29,17 @@ body and asks the worker not to state whether the worktree is committed. The com
 
 **Canary tier:** canary batch; the engine's commit-body construction and the worker prompts change.
 
+The publish read-back recognizes Linear's self-closing issue mention, `<issue id="…" label="W-925"
+href="…/issue/W-925/…" />`, as the plain identifier in its `label` (W-934). `updates.plain_mentions`, and so
+`publication_form` and the contract comparison, handled only `<issue …>W-925</issue>` and Markdown links, so a
+description whose intake held a Markdown issue link, published as a plain identifier and returned by Linear
+self-closing, stopped at `publish` with "Published checklist read-back mismatch" (W-929). Markup whose `label`
+and `href` name different issues, or that has no `label`, is left as it is.
+
+**Project impact:** none; existing configurations need no change. A batch adopts the change by pinning the new release.
+
+**Canary tier:** canary batch; the publish path's read-back comparison changes.
+
 ## v3.5.3 — 2026-11-09
 
 The Claude reviewer prompt builds its list of permitted Git commands from the same tuple as

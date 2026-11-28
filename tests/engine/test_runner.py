@@ -1204,6 +1204,27 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(published_contract_matches(
             dict(live, description=self.RESERIALIZED + "\n- [X] Produce validated output"), original))
 
+    def test_w934_self_closing_mentions_compare_equal_to_the_published_plain_identifiers(self):
+        # W-929's line 1: the intake had a Markdown link to W-925, which the runner published as a
+        # plain identifier and Linear returned as a self-closing mention; the other mention was
+        # already self-closing at intake.
+        def self_closing(identifier, uuid):
+            return (f'<issue id="{uuid}" label="{identifier}" href="https://linear.app/example/issue/'
+                    f'{identifier}/the-slug" />')
+        w929 = self_closing("W-929", "fixture-929")
+        w925 = self_closing("W-925", "fixture-925")
+        intake = f"Stop S-1, {w929} at `publish`: [W-925](<https://linear.app/example/issue/W-925>)'s RD3"
+        published = "Stop S-1, W-929 at `publish`: W-925's RD3"
+        read_back = f"Stop S-1, {w929} at `publish`: {w925}'s RD3"
+        self.assertEqual(runner_module.updates.plain_mentions(intake), published)
+        self.assertEqual(publication_form(read_back), publication_form(published))
+        self.assertEqual(publication_form(read_back), published)
+        crossed = read_back.replace("example/issue/W-925/", "example/issue/W-929/")
+        self.assertNotEqual(publication_form(crossed), publication_form(published))
+        original = dict(self.linear.data, description=intake + "\n\n- [ ] Produce validated output")
+        live = dict(original, description=read_back + "\n\n- [X] Produce validated output")
+        self.assertTrue(published_contract_matches(live, original))
+
     def test_w212_escaped_emphasis_compares_equal_and_completes_publication(self):
         # W-212's snapshot fragment quoted in W-777, with a public placeholder for the markup.
         published = '**<issue id="fixture">W-649</issue>\'s U9**'

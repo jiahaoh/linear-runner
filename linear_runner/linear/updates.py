@@ -361,6 +361,7 @@ def neutralize_issue_mentions(text):
 
 
 _MENTION_MARKUP = re.compile(r'<issue\b(?P<attrs>[^>]*)>(?P<id>[A-Z][A-Z0-9]{0,9}-\d+)</issue>'
+                             r'|<issue\b(?P<selfattrs>[^>]*?)\s*/>'
                              r'|\[(?P<link>[A-Z][A-Z0-9]{0,9}-\d+)\]\('
                              r'(?P<url><https://linear\.app/[^<>\s]*>|https://linear\.app/[^)<>\s]*)\)')
 
@@ -370,14 +371,22 @@ def plain_mentions(text):
 
     Linear links a plain identifier it knows when it saves a description: ``W-242`` comes
     back as ``<issue id="…" href="https://linear.app/<workspace>/issue/W-242/<slug>">W-242</issue>``
-    (W-242, written before that issue existed), or as a Markdown link to the issue with a
-    bare or angle-bracket URL. Markup whose ``href`` or URL names a different issue than its
-    text is left as it is. Text read from Linear is written back in this form: re-saving its
-    own markup, Linear misplaced the backticks of code spans in the same paragraph (W-483, W-484).
+    (W-242, written before that issue existed), as the self-closing
+    ``<issue id="…" label="W-242" href="…/issue/W-242/<slug>" />`` (W-934; the identifier is its
+    ``label``), or as a Markdown link to the issue with a bare or angle-bracket URL. Markup
+    whose ``href`` or URL names a different issue than its text or label is left as it is. Text read from Linear is written back in this form:
+    re-saving its own markup, Linear misplaced the backticks of code spans in the same
+    paragraph (W-483, W-484).
     """
     def plain(match):
+        attrs = match.group("attrs") or match.group("selfattrs") or ""
         identifier = match.group("id") or match.group("link")
-        target = re.search(r'href="([^"]*)"', match.group("attrs") or "")
+        if match.group("selfattrs") is not None:
+            label = re.search(r'\blabel="([A-Z][A-Z0-9]{0,9}-\d+)"', attrs)
+            if not label:
+                return match.group(0)
+            identifier = label.group(1)
+        target = re.search(r'\bhref="([^"]*)"', attrs)
         url = match.group("url") or (target.group(1) if target else None)
         if url and url.startswith("<"):
             url = url[1:-1]

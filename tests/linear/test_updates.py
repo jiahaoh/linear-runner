@@ -654,6 +654,34 @@ class MentionTests(unittest.TestCase):
                 link = f"[W-622](<https://linear.app/example/issue/{target}>)"
                 self.assertEqual(updates.plain_mentions(link), link)
 
+    # W-929's line 1 as the runner published it (plain identifiers) and as Linear returned it
+    # (W-934): the mention that was a Markdown link in the intake comes back self-closing.
+    W929_LABELS = {"W-929": "fixture-929", "W-925": "fixture-925"}
+
+    @classmethod
+    def self_closing(cls, identifier, href=None):
+        href = href or f"https://linear.app/example/issue/{identifier}/the-slug"
+        return f'<issue id="{cls.W929_LABELS[identifier]}" label="{identifier}" href="{href}" />'
+
+    def test_plain_mentions_normalizes_the_self_closing_form(self):
+        read_back = (f"Filed by the coordinating session, stop S-1, {self.self_closing('W-929')} at `publish`: "
+                     f"{self.self_closing('W-925')}'s RD3")
+        self.assertEqual(updates.plain_mentions(read_back),
+                         "Filed by the coordinating session, stop S-1, W-929 at `publish`: W-925's RD3")
+        # Attribute order and spacing do not matter; the label is the identifier.
+        self.assertEqual(updates.plain_mentions('<issue href="https://linear.app/x/issue/W-7" label="W-7"/>'), "W-7")
+        self.assertEqual(updates.plain_mentions(
+            '<issue id="a" label="W-7" href="https://linear.app/x/issue/W-7?view=1" />'), "W-7")
+
+    def test_plain_mentions_leaves_a_self_closing_mention_that_names_two_issues(self):
+        crossed = self.self_closing("W-925", href="https://linear.app/example/issue/W-929/the-slug")
+        self.assertEqual(updates.plain_mentions(f"See {crossed}."), f"See {crossed}.")
+        for markup in ('<issue id="a" href="https://linear.app/x/issue/W-7" />',
+                       '<issue id="a" label="W-7" href="https://linear.app/x/issue/W-70/slug" />',
+                       '<issue id="a" label="W-7" href="https://linear.app/x/issue/W-7-other" />'):
+            with self.subTest(markup=markup):
+                self.assertEqual(updates.plain_mentions(markup), markup)
+
     def test_bare_identifiers_and_linear_urls_become_inline_code(self):
         cases = {
             "Filing W-194 auto-added a related link to W-193.": "Filing `W-194` auto-added a related link to `W-193`.",
